@@ -267,34 +267,54 @@ export default function HomePage() {
     setSavedFilesCount(0);
     setExportPhase('downloading');
 
-    // Sequential queue for individual file downloads: as soon as the server
-    // reports a file is done, it is fetched and saved to disk.
+    // Parallel queue for individual file downloads: as soon as the server
+    // reports a file is done, it is fetched and saved to disk. Failures are
+    // isolated to the affected file and do not stop the remaining downloads.
     const fileQueue: Array<string> = [];
     let queueRunning = false;
+    let allFilesReceived = false;
     let fileSessionId = '';
     let queueErrors = 0;
+    const MAX_CLIENT_PARALLEL = 4;
+    let queuePromise: Promise<void> | null = null;
 
-    const pumpQueue = async () => {
-      if (queueRunning) return;
-      queueRunning = true;
-      while (fileQueue.length > 0) {
-        const fileName = fileQueue.shift()!;
-        try {
-          const res = await fetch(
-            `/api/playlist-item?session=${encodeURIComponent(fileSessionId)}&file=${encodeURIComponent(fileName)}`
-          );
-          if (!res.ok) {
-            queueErrors++;
+    const pumpQueue = (): Promise<void> => {
+      if (queuePromise) return queuePromise;
+      queuePromise = (async () => {
+        queueRunning = true;
+
+      const worker = async () => {
+        while (!allFilesReceived || fileQueue.length > 0) {
+          const fileName = fileQueue.shift();
+          if (!fileName) {
+            // Wait briefly for more files (or completion) instead of exiting,
+            // so workers stay alive across gaps between finished files.
+            await new Promise((r) => setTimeout(r, 50));
             continue;
           }
-          const blob = await res.blob();
-          triggerBlobDownload(blob, fileName);
-          setSavedFilesCount((c) => c + 1);
-        } catch {
-          queueErrors++;
+          try {
+            const res = await fetch(
+              `/api/playlist-item?session=${encodeURIComponent(fileSessionId)}&file=${encodeURIComponent(fileName)}`
+            );
+            if (!res.ok) {
+              queueErrors++;
+              continue;
+            }
+            const blob = await res.blob();
+            triggerBlobDownload(blob, fileName);
+            setSavedFilesCount((c) => c + 1);
+          } catch {
+            queueErrors++;
+          }
         }
-      }
+      };
+
+      await Promise.all(
+        Array.from({ length: MAX_CLIENT_PARALLEL }, () => worker())
+      );
       queueRunning = false;
+      })();
+      return queuePromise;
     };
 
     try {
@@ -360,6 +380,7 @@ export default function HomePage() {
         } else if (evt.type === 'complete') {
           zipSessionId = evt.sessionId;
           filesModeComplete = evt.mode === 'files';
+          allFilesReceived = true;
           zipName = evt.zipName || `${result!.title || 'Playlist'}_${playlistExportFormat.toUpperCase()}.zip`;
         } else if (evt.type === 'error') {
           throw new Error(evt.message || 'Playlist export failed.');
@@ -388,6 +409,10 @@ export default function HomePage() {
           handleEvent(JSON.parse(buffer));
         } catch {}
       }
+
+      // Ensure workers are released even if the completion event was missed.
+      allFilesReceived = true;
+      await pumpQueue();
 
       if (!zipSessionId) {
         throw new Error('Export finished but no archive was produced.');
